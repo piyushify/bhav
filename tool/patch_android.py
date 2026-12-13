@@ -41,10 +41,10 @@ kts, groovy = app / "build.gradle.kts", app / "build.gradle"
 if kts.exists():
     g = kts.read_text()
     if "keystoreProperties" not in g:
-        props = ('val keystoreProperties = java.util.Properties()\n'
+        props = ('val keystoreProperties = Properties()\n'
                  'val keystorePropertiesFile = rootProject.file("key.properties")\n'
                  'if (keystorePropertiesFile.exists()) {\n'
-                 '    keystoreProperties.load(java.io.FileInputStream(keystorePropertiesFile))\n'
+                 '    keystoreProperties.load(FileInputStream(keystorePropertiesFile))\n'
                  '}\n\n')
         sc = ('    signingConfigs {\n'
               '        create("release") {\n'
@@ -60,7 +60,7 @@ if kts.exists():
         if n1 == 0 or n2 == 0:
             print("WARNING: build.gradle.kts has an unexpected layout; release signing was NOT set up (APK will be debug-signed)."); ok = False
         else:
-            kts.write_text(g)
+            kts.write_text("import java.util.Properties\nimport java.io.FileInputStream\n\n" + g)
     print("gradle (kts) ok")
 elif groovy.exists():
     g = groovy.read_text()
