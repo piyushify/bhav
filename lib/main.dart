@@ -45,6 +45,13 @@ class App extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: theme(Brightness.light),
       darkTheme: theme(Brightness.dark),
+      builder: (context, child) => ColoredBox(
+        color: Theme.of(context).colorScheme.surface,
+        child: SafeArea(
+          top: false,
+          child: MediaQuery.withClampedTextScaling(maxScaleFactor: 1.3, child: child!),
+        ),
+      ),
       home: Home(s, sy),
     );
   }
@@ -124,8 +131,13 @@ Future<String?> pickCat(BuildContext c, Store s, {String? exclude, bool allowTop
 /// Ask camera or gallery, then hand the chosen photo to [onPicked].
 void pickPhoto(BuildContext context, Future<void> Function(XFile) onPicked) {
   Future<void> go(ImageSource src) async {
-    final x = await ImagePicker().pickImage(source: src, maxWidth: 1400, imageQuality: 82);
-    if (x != null) await onPicked(x);
+    final m = ScaffoldMessenger.of(context);
+    try {
+      final x = await ImagePicker().pickImage(source: src, maxWidth: 1400, imageQuality: 82);
+      if (x != null) await onPicked(x);
+    } catch (e) {
+      m.showSnackBar(SnackBar(content: Text('Could not add the photo: $e')));
+    }
   }
 
   showModalBottomSheet(
@@ -433,10 +445,10 @@ class _HomeState extends State<Home> {
                     Text(place == 'all' ? 'pieces in total' : 'pieces at ${places[place]}', style: t.bodyMedium?.copyWith(color: cs.onPrimaryContainer)),
                   ]),
                 ),
-                Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                Flexible(child: Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
                   Text('At cost ₹${money(cv)}', style: t.bodyMedium?.copyWith(color: cs.onPrimaryContainer)),
                   Text('At retail ₹${money(rv)}', style: t.bodyMedium?.copyWith(color: cs.onPrimaryContainer, fontWeight: FontWeight.w700)),
-                ]),
+                ])),
               ]),
               color: cs.primaryContainer,
               pad: const EdgeInsets.all(18),
@@ -504,7 +516,7 @@ class _ProductState extends State<ProductPage> {
   Future<void> _setN(Map<String, dynamic> cv) async {
     final r = await ask(context, 'Pieces at ${places[place]}', ['Pieces'], init: ['${s.qty(cv, place)}'], numericFrom: 0);
     final n = int.tryParse(r?[0] ?? '');
-    if (n != null) s.setStock(cv, place, n);
+    if (n != null) s.countStock(cv, place, n);
   }
 
   Widget _priceRow(Map<String, dynamic> p, String k) {
@@ -849,7 +861,7 @@ class _SellState extends State<SellPage> {
   String? _warn(_Line l) {
     final p = l.pid == null ? null : s.prod(l.pid!);
     final mn = p == null ? null : s.price(p, mode == 'ur' ? 'mr' : 'mw');
-    final r = double.tryParse(l.r.text);
+    final r = amount(l.r.text);
     if (mn != null && r != null && r < mn) return 'Below the minimum price of ₹${money(mn)}';
     return null;
   }
@@ -868,8 +880,13 @@ class _SellState extends State<SellPage> {
         setState(() => err = 'Enter the pieces for every item.');
         return;
       }
+      final rate = amount(l.r.text);
+      if (rate == null || rate == 0) {
+        setState(() => err = 'Enter the price for every item.');
+        return;
+      }
       need[l.cid!] = (need[l.cid!] ?? 0) + n;
-      ls.add({'item': l.cid, 'qty': n, 'rate': double.tryParse(l.r.text) ?? 0.0});
+      ls.add({'item': l.cid, 'qty': n, 'rate': rate});
     }
     if (ls.isEmpty) {
       setState(() => err = 'Choose at least one item.');
@@ -960,7 +977,7 @@ class _SellState extends State<SellPage> {
     for (final l in lines) {
       final n = int.tryParse(l.q.text) ?? 0;
       pcs += n;
-      total += n * (double.tryParse(l.r.text) ?? 0);
+      total += n * (amount(l.r.text) ?? 0);
     }
     return Scaffold(
       appBar: AppBar(title: const Text('Sell')),
@@ -999,6 +1016,7 @@ class _SellState extends State<SellPage> {
 
 // --------------------------------------------------------- notifications ----
 const _groups = [
+  ('check', 'Check the count'),
   ('out', 'Finished, restock now'),
   ('low', 'Running low'),
   ('fast', 'Selling fast'),
@@ -1078,8 +1096,8 @@ class SalesPage extends StatelessWidget {
           double amt(Iterable<Map<String, dynamic>> a) => a.fold(0.0, (x, e) => x + (e['qty'] as int) * ((e['rate'] as num).toDouble()));
           double profit(Iterable<Map<String, dynamic>> a) => a.fold(0.0, (x, e) {
                 final cv = s.col(e['item'] as String);
-                final cp = cv == null ? null : s.price(s.pOf(cv), 'cp');
-                return cp == null ? x : x + (e['qty'] as int) * ((e['rate'] as num).toDouble() - cp);
+                final cp = (e['cost'] as double?) ?? (cv == null ? null : s.price(s.pOf(cv), 'cp'));
+                return cp == null || (e['rate'] as num) <= 0 ? x : x + (e['qty'] as int) * ((e['rate'] as num).toDouble() - cp);
               });
           final today = s.sales.where((e) => (e['t'] as int) >= d0);
           final week = s.sales.where((e) => (e['t'] as int) >= wk);
@@ -1184,6 +1202,15 @@ class _SyncPageState extends State<SyncPage> {
                   Text('Last synced: ${_when(sy.last)}', style: t.bodySmall),
                 ]),
               ),
+              if (sy.rejected.isNotEmpty)
+                card(
+                  context,
+                  Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text('${sy.rejected.length} change(s) were refused by the cloud and saved aside.', style: TextStyle(color: cs.error)),
+                    Text(sy.rejected.last, maxLines: 4, overflow: TextOverflow.ellipsis, style: t.bodySmall),
+                    TextButton(onPressed: sy.retryRejected, child: const Text('Try again')),
+                  ]),
+                ),
               Wrap(spacing: 8, children: [
                 FilledButton(onPressed: sy.connect, child: const Text('Reconnect')),
                 TextButton(onPressed: sy.signOut, child: const Text('Sign out')),

@@ -1,7 +1,7 @@
 name: bhav
 description: "Bhav: stock, prices, products and colors for the shop, kept at four places."
 publish_to: 'none'
-version: 2.0.0+2
+version: 2.0.2+4
 
 environment:
   sdk: ^3.9.0

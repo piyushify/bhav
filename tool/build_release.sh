@@ -55,7 +55,7 @@ say "Generating database code"
 dart run build_runner build --delete-conflicting-outputs
 say "Checking the code"
 flutter analyze --no-fatal-infos --no-fatal-warnings
-flutter test || echo "WARNING: a test failed (see above). The build continues."
+flutter test
 
 say "Building release APKs"
 flutter build apk --release

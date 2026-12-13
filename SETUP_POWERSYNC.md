@@ -4,7 +4,7 @@ The app works on the phone without any of this. Do this when you want the cloud 
 
 ## 1. Supabase project and login
 1. Create a project at https://supabase.com. Remember the database password.
-2. **Project settings > API**: copy the **Project URL** and the **anon public key**.
+2. **Project settings > API**: copy the **Project URL** and the **publishable key** (under API Keys; starts with `sb_publishable_`).
 3. **Authentication > Users > Add user > Create new user**: enter an email and password and tick **Auto confirm user**.
    Use this login on every phone that should share the stock.
 
@@ -33,7 +33,10 @@ create table if not exists stock_moves (
   color_id uuid, place text, delta integer, ref text, ts bigint);
 create table if not exists sales (
   id uuid primary key, owner uuid not null default auth.uid(),
-  color_id uuid, place text, qty integer, rate double precision, mode text, ts bigint);
+  color_id uuid, place text, qty integer, rate double precision, mode text, cost double precision, ts bigint);
+alter table sales add column if not exists cost double precision;
+
+grant select, insert, update, delete on categories, products, product_images, colors, stock_moves, sales to authenticated;
 
 do $$
 declare t text;
@@ -68,29 +71,29 @@ alter default privileges in schema public grant select on tables to powersync_ro
 
 ## 4. PowerSync instance
 1. Sign in at https://www.powersync.com and create a new instance (the free plan is enough).
-2. **Connections / Database**: add your Supabase Postgres. Use the host from Supabase's **Connect** button (the
-   direct connection; if it needs IPv6 use the session pooler), database `postgres`, user `powersync_role`
+2. **Connections / Database**: add your Supabase Postgres. Use the **direct connection** host from Supabase's **Connect** button (not a pooler), database `postgres`, user `powersync_role`
    and the password from step 3.
-3. **Client authentication**: turn on **Use Supabase Auth** (it asks for the JWT secret from
-   Supabase > Project settings > JWT, or uses the JWKS endpoint, depending on the dashboard version).
-4. **Sync rules**: paste this and deploy:
+3. **Client authentication**: turn on **Use Supabase Auth**, then **Save and Deploy**.
+4. **Sync Streams**: paste this and deploy:
 
 ```yaml
-bucket_definitions:
+config:
+  edition: 3
+streams:
   user_data:
-    parameters: select request.user_id() as user_id
-    data:
-      - select * from categories where owner = bucket.user_id
-      - select * from products where owner = bucket.user_id
-      - select * from product_images where owner = bucket.user_id
-      - select * from colors where owner = bucket.user_id
-      - select * from stock_moves where owner = bucket.user_id
-      - select * from sales where owner = bucket.user_id
+    auto_subscribe: true
+    queries:
+      - SELECT * FROM categories WHERE owner = auth.user_id()
+      - SELECT * FROM products WHERE owner = auth.user_id()
+      - SELECT * FROM product_images WHERE owner = auth.user_id()
+      - SELECT * FROM colors WHERE owner = auth.user_id()
+      - SELECT * FROM stock_moves WHERE owner = auth.user_id()
+      - SELECT * FROM sales WHERE owner = auth.user_id()
 ```
 5. Copy the **instance URL**.
 
 ## 5. The app
-Paste the Supabase URL, anon key and PowerSync URL into `lib/config.dart`, build, install, tap the cloud icon and sign in.
+Paste the Supabase URL, publishable key and PowerSync URL into `lib/config.dart`, build, install, tap the cloud icon and sign in.
 
 The dashboard screens change from time to time. If a label differs, follow the PowerSync "Supabase + PowerSync" guide
 for the same step.

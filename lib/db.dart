@@ -32,7 +32,7 @@ final psSchema = ps.Schema([
   ps.Table('colors', [ps.Column.text('product_id'), ps.Column.text('name'), ps.Column.text('code'), ps.Column.text('photo'), ps.Column.integer('ts')]),
   // Stock is never overwritten: every change is one row (+10, -2 ...) and the count is the sum.
   ps.Table('stock_moves', [ps.Column.text('color_id'), ps.Column.text('place'), ps.Column.integer('delta'), ps.Column.text('ref'), ps.Column.integer('ts')]),
-  ps.Table('sales', [ps.Column.text('color_id'), ps.Column.text('place'), ps.Column.integer('qty'), ps.Column.real('rate'), ps.Column.text('mode'), ps.Column.integer('ts')]),
+  ps.Table('sales', [ps.Column.text('color_id'), ps.Column.text('place'), ps.Column.integer('qty'), ps.Column.real('rate'), ps.Column.text('mode'), ps.Column.real('cost'), ps.Column.integer('ts')]),
 ]);
 
 // Drift reads the same tables. PowerSync owns them, so Drift never creates or migrates anything.
@@ -135,6 +135,7 @@ class Sales extends Table {
   IntColumn get qty => integer().nullable()();
   RealColumn get rate => real().nullable()();
   TextColumn get mode => text().nullable()();
+  RealColumn get cost => real().nullable()();
   IntColumn get ts => integer().nullable()();
 }
 

@@ -22,11 +22,48 @@ const _uuid = Uuid();
 String uid() => _uuid.v4(); // Postgres ids are uuids
 String money(num v) => v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2);
 
+/// Reads money typed by a person: "1,200" and "₹ 1200" are both 1200. Null if not a valid amount.
+double? amount(String s) {
+  final x = double.tryParse(s.replaceAll(RegExp(r'[,\s₹]'), ''));
+  return x != null && x.isFinite && x >= 0 ? x : null;
+}
+
+/// category id -> parent id. Loops (two phones moving categories into each other) are broken,
+/// and categories whose parent was deleted are left out.
+Map<String, String?> liveParents(Map<String, String?> all) {
+  final par = Map<String, String?>.of(all);
+  for (final id in all.keys) {
+    final seen = <String>[id];
+    var x = par[id];
+    while (x != null && !seen.contains(x)) {
+      seen.add(x);
+      x = par[x];
+    }
+    if (x != null) {
+      final loop = seen.sublist(seen.indexOf(x))..sort();
+      par[loop.first] = null;
+    }
+  }
+  bool rooted(String id) {
+    var x = par[id];
+    while (x != null) {
+      if (!par.containsKey(x)) return false;
+      x = par[x];
+    }
+    return true;
+  }
+
+  return {for (final id in par.keys) if (rooted(id)) id: par[id]};
+}
+
+/// One ledger row: a 'count' row sets the stock (delta holds the counted number), others add to it.
+int applyMove(int now, String? ref, int delta) => ref == 'count' ? delta : now + delta;
+
 Map<String, dynamic> parsePrices(List<String> v) {
   final m = <String, dynamic>{};
   var i = 0;
   for (final k in priceTypes.keys) {
-    final x = double.tryParse(v[i++]);
+    final x = amount(v[i++]);
     if (x != null) m[k] = x;
   }
   return m;
@@ -133,6 +170,7 @@ class Store extends ChangeNotifier {
     pr.sort((a, b) => o(a.ts, a.id, b.ts, b.id));
     ir.sort((a, b) => o(a.ts, a.id, b.ts, b.id));
     kr.sort((a, b) => o(a.ts, a.id, b.ts, b.id));
+    mr.sort((a, b) => o(a.ts, a.id, b.ts, b.id));
     sr.sort((a, b) => o(a.ts, a.id, b.ts, b.id));
 
     Map<String, dynamic> prices(double? a, double? b, double? c, double? d, double? e) =>
@@ -143,18 +181,13 @@ class Store extends ChangeNotifier {
     for (final m in mr) {
       final s = stock.putIfAbsent(m.colorId ?? '', () => <String, dynamic>{});
       final k = m.place ?? '';
-      s[k] = ((s[k] as int?) ?? 0) + (m.delta ?? 0);
+      s[k] = applyMove((s[k] as int?) ?? 0, m.ref, m.delta ?? 0);
     }
 
     // drop anything whose parent was deleted on another phone
-    var live = cr.toList();
-    while (true) {
-      final ids = live.map((c) => c.id).toSet();
-      final next = live.where((c) => c.parentId == null || ids.contains(c.parentId)).toList();
-      if (next.length == live.length) break;
-      live = next;
-    }
-    final catIds = live.map((c) => c.id).toSet();
+    final par = liveParents({for (final c in cr) c.id: c.parentId});
+    final live = cr.where((c) => par.containsKey(c.id)).toList();
+    final catIds = par.keys.toSet();
     final imgs = <String, List<String>>{};
     for (final i in ir) {
       (imgs[i.productId ?? ''] ??= <String>[]).add(i.file ?? '');
@@ -171,7 +204,7 @@ class Store extends ChangeNotifier {
       });
     }
     cats = [
-      for (final c in live) <String, dynamic>{'id': c.id, 'name': c.name ?? '', 'parent': c.parentId, 'prices': prices(c.pCp, c.pMr, c.pMw, c.pUr, c.pUw)},
+      for (final c in live) <String, dynamic>{'id': c.id, 'name': c.name ?? '', 'parent': par[c.id], 'prices': prices(c.pCp, c.pMr, c.pMw, c.pUr, c.pUw)},
     ];
     products = [
       for (final p in pr)
@@ -188,7 +221,7 @@ class Store extends ChangeNotifier {
     ];
     sales = [
       for (final s in sr)
-        <String, dynamic>{'id': s.id, 'item': s.colorId, 'place': s.place, 'qty': s.qty ?? 0, 'rate': s.rate ?? 0.0, 'mode': s.mode ?? 'retail', 't': s.ts ?? 0},
+        <String, dynamic>{'id': s.id, 'item': s.colorId, 'place': s.place, 'qty': s.qty ?? 0, 'rate': s.rate ?? 0.0, 'mode': s.mode ?? 'retail', 'cost': s.cost, 't': s.ts ?? 0},
     ];
     notifyListeners();
   }
@@ -224,7 +257,8 @@ class Store extends ChangeNotifier {
       await tx.execute('INSERT INTO ${o.t} (${k.join(',')}) VALUES (${List.filled(k.length, '?').join(',')})', [for (final c in k) a[c]]);
       return;
     }
-    final k = a.keys.where((c) => c != 'id').toList();
+    final k = a.keys.where((c) => c != 'id' && a[c] != o.before![c]).toList();
+    if (k.isEmpty) return;
     await tx.execute('UPDATE ${o.t} SET ${k.map((c) => '$c = ?').join(',')} WHERE id = ?', [for (final c in k) a[c], a['id']]);
   }
 
@@ -452,6 +486,14 @@ class Store extends ChangeNotifier {
     await _run([_ins('stock_moves', {'id': uid(), 'color_id': cv['id'], 'place': place, 'delta': d, 'ref': null, 'ts': _now})]);
   }
 
+  Future<void> countStock(Map cv, String place, int n) async {
+    final v = n < 0 ? 0 : n;
+    if (v == qty(cv, place)) return;
+    _bump(cv, place, v - qty(cv, place));
+    notifyListeners();
+    await _run([_ins('stock_moves', {'id': uid(), 'color_id': cv['id'], 'place': place, 'delta': v, 'ref': 'count', 'ts': _now})]);
+  }
+
   Future<void> move(Map cv, String from, String to, int n) async {
     final ref = uid(), t = _now;
     _bump(cv, from, -n);
@@ -471,6 +513,7 @@ class Store extends ChangeNotifier {
       ops.add(_ins('sales', {'id': sid, 'color_id': cid, 'place': place, 'qty': n, 'rate': l['rate'], 'mode': mode, 'ts': t}));
       ops.add(_ins('stock_moves', {'id': uid(), 'color_id': cid, 'place': place, 'delta': -n, 'ref': sid, 'ts': t}));
       final cv = col(cid);
+      ops[ops.length - 2].after!['cost'] = cv == null ? null : price(pOf(cv), 'cp');
       if (cv != null) _bump(cv, place, -n);
     }
     notifyListeners();
@@ -676,6 +719,9 @@ class Store extends ChangeNotifier {
       }
 
       final tot = qty(cv, 'all');
+      for (final k in places.keys) {
+        if (n(k) < 0) out.add(Alert('check', '$nm: ${places[k]} shows ${n(k)}. Count it again.', cid));
+      }
       if (places.keys.every((k) => g(k) == 0)) {
         out.add(Alert('buy', '$nm: out of stock everywhere. Buy more.', cid));
         continue;

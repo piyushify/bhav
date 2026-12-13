@@ -23,7 +23,8 @@ class Cloud extends ChangeNotifier {
   StreamSubscription? _sub;
   Timer? _imgT;
   bool _imgBusy = false;
-  final _miss = <String>{}; // photos that do not exist in the cloud (yet); not asked for again until restart
+  final _miss = <String>{}; // photos not in the cloud yet; asked for again after a minute
+  Timer? _retry;
 
   bool get enabled => ![supabaseUrl, supabaseAnonKey, powersyncUrl].any((v) => v.contains('YOUR-'));
   bool get signedIn => _uid != null;
@@ -117,6 +118,42 @@ class Cloud extends ChangeNotifier {
     _set('off', '');
   }
 
+  // ---- sending changes ----
+  Future<http.Response> send(Map<String, dynamic> c) {
+    final url = Uri.parse('$supabaseUrl/rest/v1/${c['table']}');
+    final one = url.replace(query: 'id=eq.${c['id']}');
+    return (switch (c['op']) {
+      'put' => http.post(url,
+          headers: {...headers, 'Prefer': 'resolution=merge-duplicates,return=minimal'},
+          body: jsonEncode({...?(c['data'] as Map<String, dynamic>?), 'id': c['id']})),
+      'patch' => http.patch(one, headers: headers, body: jsonEncode(c['data'])),
+      _ => http.delete(one, headers: headers),
+    })
+        .timeout(const Duration(seconds: 30));
+  }
+
+  List<String> get rejected => _p?.getStringList('cloud_rejected') ?? [];
+
+  Future<void> setAside(Map<String, dynamic> c) async {
+    await _p!.setStringList('cloud_rejected', [...rejected, jsonEncode(c)]);
+    notifyListeners();
+  }
+
+  Future<void> retryRejected() async {
+    try {
+      await ensureToken();
+      final sent = <String>{};
+      for (final s in rejected) {
+        final r = await send(jsonDecode(s) as Map<String, dynamic>);
+        if (r.statusCode < 300) sent.add(s);
+      }
+      await _p!.setStringList('cloud_rejected', rejected.where((s) => !sent.contains(s)).toList());
+      notifyListeners();
+    } catch (e) {
+      _set('error', '$e');
+    }
+  }
+
   // ---- PowerSync connection ----
   Future<void> connect() async {
     if (!enabled || !signedIn) return;
@@ -153,9 +190,11 @@ class Cloud extends ChangeNotifier {
   Future<void> _syncImages() async {
     if (_imgBusy || _p == null) return;
     _imgBusy = true;
+    var again = false;
+    _miss.clear();
     try {
       await ensureToken();
-      final up = (_p!.getStringList('cloud_up') ?? []).toSet();
+      final up = (_p!.getStringList('cloud_up_$_uid') ?? []).toSet();
       for (final n in store.imageNames()) {
         final f = File(store.imgPath(n));
         if (await f.exists()) {
@@ -165,7 +204,11 @@ class Cloud extends ChangeNotifier {
                   headers: {'apikey': supabaseAnonKey, 'Authorization': 'Bearer $_access', 'Content-Type': 'application/octet-stream', 'x-upsert': 'true'},
                   body: await f.readAsBytes())
               .timeout(const Duration(seconds: 60));
-          if (r.statusCode >= 200 && r.statusCode < 300) up.add(n);
+          if (r.statusCode >= 200 && r.statusCode < 300) {
+            up.add(n);
+          } else {
+            again = true;
+          }
         } else {
           if (_miss.contains(n)) continue;
           final r = await http
@@ -181,11 +224,15 @@ class Cloud extends ChangeNotifier {
           }
         }
       }
-      await _p!.setStringList('cloud_up', up.toList());
+      again = again || _miss.isNotEmpty;
+      await _p!.setStringList('cloud_up_$_uid', up.toList());
     } catch (_) {
+      again = true;
       // photos are retried on the next sync; they must never stop the data sync
     } finally {
       _imgBusy = false;
+      _retry?.cancel();
+      if (again && signedIn) _retry = Timer(const Duration(minutes: 1), _imgSoon);
     }
   }
 }
@@ -208,18 +255,15 @@ class _Connector extends ps.PowerSyncBackendConnector {
     if (tx == null) return;
     await c.ensureToken();
     for (final op in tx.crud) {
-      final url = '$supabaseUrl/rest/v1/${op.table}';
-      final r = await (switch (op.op) {
-        ps.UpdateType.put => http.post(Uri.parse(url),
-            headers: {...c.headers, 'Prefer': 'resolution=merge-duplicates,return=minimal'}, body: jsonEncode({...?op.opData, 'id': op.id})),
-        ps.UpdateType.patch => http.patch(Uri.parse('$url?id=eq.${op.id}'), headers: c.headers, body: jsonEncode(op.opData)),
-        ps.UpdateType.delete => http.delete(Uri.parse('$url?id=eq.${op.id}'), headers: c.headers),
-      }).timeout(const Duration(seconds: 30));
-      final code = r.statusCode;
-      if (code >= 300) {
-        // Network, login and server problems are retried. Any other error means this one change can never
-        // succeed, so it is skipped instead of blocking everything behind it.
-        if (code == 401 || code == 408 || code == 429 || code >= 500) throw 'Upload failed ($code)';
+      final change = <String, dynamic>{'op': op.op.name, 'table': op.table, 'id': op.id, 'data': op.opData};
+      final r = await c.send(change);
+      if (r.statusCode < 300) continue;
+      // Database codes 22xxx and 23xxx mean this data itself is invalid: keep a copy and go on.
+      // Anything else (login, setup, network, server) stays queued and is tried again.
+      if (RegExp(r'"code"\s*:\s*"2[23]').hasMatch(r.body)) {
+        await c.setAside({...change, 'error': r.body});
+      } else {
+        throw 'Upload failed (${r.statusCode}) for ${op.table}: ${r.body}';
       }
     }
     await tx.complete();
